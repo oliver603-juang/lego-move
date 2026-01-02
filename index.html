@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>樂高抽屜快速搬移工具</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, getDocs, writeBatch, doc, updateDoc, arrayUnion, arrayRemove, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- Firebase Config ---
+        const fallbackConfig = {
+          apiKey: "AIzaSyAXwfm45p417iStJ556rYxR-qsty6dSaXc",
+          authDomain: "lego-number.firebaseapp.com",
+          projectId: "lego-number",
+          storageBucket: "lego-number.firebasestorage.app",
+          messagingSenderId: "1041577725604",
+          appId: "1:1041577725604:web:b46696cd0933d1a3602031",
+          measurementId: "G-25BT9NGHW1"
+        };
+
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : fallbackConfig;
+        
+        let db;
+        let allParts = []; 
+        let simulatedMapping = {}; 
+        let selectedPartId = null;
+
+        async function initApp() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                db = getFirestore(app);
+                
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        document.getElementById('status').innerHTML = '<span class="text-green-600 font-bold">已連線</span>';
+                        document.getElementById('load-btn').disabled = false;
+                        // Expose DB functions to window for UI calls
+                        window.dbFuncs = { updateDoc, doc, arrayUnion, arrayRemove, getDoc, db };
+                    } else {
+                        signInAnonymously(auth);
+                    }
+                });
+            } catch (e) {
+                console.error("Firebase Error", e);
+                document.getElementById('status').innerHTML = '<span class="text-red-500">連線錯誤</span>';
+            }
+        }
+
+        // --- 主程式邏輯 ---
+
+        window.loadAndOptimize = async () => {
+            if (!db) return;
+            const btn = document.getElementById('load-btn');
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 讀取中...';
+            btn.disabled = true;
+
+            const mainLimit = parseInt(document.getElementById('cfg-limit').value);
+
+            try {
+                const querySnapshot = await getDocs(collection(db, 'artifacts', 'lego-number-app', 'public', 'data', 'lego_mappings'));
+                
+                // 預先掃描
+                const drawerUsage = {}; 
+                querySnapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const partId = data.part_id;
+                    let currentDrawers = [];
+                    if (Array.isArray(data.drawers)) currentDrawers = data.drawers;
+                    else if (data.drawer_id) currentDrawers = [data.drawer_id];
+
+                    currentDrawers.forEach(d => {
+                        const numStr = d.replace('a', '');
+                        if (!drawerUsage[numStr]) drawerUsage[numStr] = new Set();
+                        drawerUsage[numStr].add(partId);
+                    });
+                });
+
+                let rawParts = [];
+                querySnapshot.forEach((doc) => {
+                    const data = doc.data();
+                    let currentDrawers = [];
+                    if (Array.isArray(data.drawers)) currentDrawers = data.drawers;
+                    else if (data.drawer_id) currentDrawers = [data.drawer_id];
+
+                    // 這裡的 currentDrawers 就是目前雲端上真實的位置
+                    // 我們會用它來初始化 new_drawers (模擬位置)，方便直接從現狀開始操作
+                    
+                    const mainOld = [];
+                    const overflowOld = [];
+                    let occupiesMainExclusively = false;
+
+                    currentDrawers.forEach(d => {
+                        const num = parseInt(d.replace('a', ''));
+                        if (num > mainLimit) overflowOld.push(d);
+                        else {
+                            mainOld.push(d);
+                            if (drawerUsage[d.replace('a', '')].size === 1) occupiesMainExclusively = true;
+                        }
+                    });
+
+                    const isHighVolumeInitial = overflowOld.length > 0 || occupiesMainExclusively;
+
+                    rawParts.push({
+                        id: data.part_id,
+                        name: data.part_name || "", 
+                        img: data.img_url || "",
+                        current_drawers: currentDrawers, // 真實位置
+                        new_drawers: [...currentDrawers], // 用於模擬的位置 (初始=真實)
+                        isHighVolume: isHighVolumeInitial
+                    });
+                });
+
+                allParts = rawParts; 
+                
+                // --- 修正：確保 DOM 元素存在後再更新 ---
+                const totalPartsEl = document.getElementById('total-parts');
+                if (totalPartsEl) {
+                    totalPartsEl.textContent = allParts.length;
+                }
+                
+                renderUI();       
+                
+                btn.innerHTML = '<i class="fa-solid fa-rotate-right"></i> 重新整理';
+                btn.disabled = false;
+                document.getElementById('simulation-area').classList.remove('hidden');
+
+            } catch (error) {
+                console.error("Error:", error);
+                alert("讀取失敗: " + error.message);
+                btn.innerHTML = '讀取';
+                btn.disabled = false;
+            }
+        };
+
+        // --- 核心：繪圖邏輯 (Grid & List) ---
+        function renderUI() {
+            const rows = parseInt(document.getElementById('cfg-rows').value);
+            const cols = parseInt(document.getElementById('cfg-cols').value);
+            const mainLimit = parseInt(document.getElementById('cfg-limit').value);
+            
+            const gridContainer = document.getElementById('grid-container');
+            gridContainer.innerHTML = '';
+            gridContainer.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+            gridContainer.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
+
+            // 建立 drawer -> parts 的對照表
+            simulatedMapping = {};
+            allParts.forEach(p => {
+                // p.new_drawers 是一個陣列，包含該零件所在的所有抽屜
+                p.new_drawers.forEach(d => {
+                    const dStr = d.toString().replace('a', ''); // 正規化
+                    if (!simulatedMapping[dStr]) simulatedMapping[dStr] = [];
+                    simulatedMapping[dStr].push(p);
+                });
+            });
+
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    const logicalColIndex = (cols - 1) - c; 
+                    const drawerNum = (logicalColIndex * rows) + r + 1;
+                    const drawerStr = drawerNum.toString();
+                    
+                    const cell = document.createElement('div');
+                    cell.className = 'border border-gray-300 bg-white p-1 text-xs relative flex flex-col justify-between overflow-hidden h-28 transition cursor-pointer hover:border-blue-500 hover:ring-2 hover:ring-blue-200'; 
+                    
+                    // 點擊抽屜開啟「搬移視窗」
+                    cell.onclick = () => openMoveModal(drawerStr, simulatedMapping[drawerStr] || []);
+
+                    const numTag = document.createElement('div');
+                    numTag.className = 'absolute top-0 left-0 bg-gray-200 px-1 text-[10px] font-bold z-10 pointer-events-none';
+                    numTag.innerText = drawerNum;
+                    
+                    if (drawerNum > mainLimit) {
+                        cell.classList.add('bg-yellow-50');
+                        numTag.classList.add('text-yellow-700');
+                    } else {
+                        numTag.classList.add('text-blue-700');
+                    }
+                    cell.appendChild(numTag);
+
+                    const partsInDrawer = simulatedMapping[drawerStr] || [];
+                    const contentDiv = document.createElement('div');
+                    contentDiv.className = 'flex flex-col items-center justify-center h-full w-full pt-3 gap-1 pointer-events-none'; // 讓點擊事件穿透到 cell
+                    
+                    partsInDrawer.forEach(p => {
+                        const pDiv = document.createElement('div');
+                        let borderClass = 'border-gray-100';
+                        let bgClass = 'bg-white/80';
+                        if (p.isHighVolume) {
+                            borderClass = 'border-red-200';
+                            bgClass = 'bg-red-50';
+                        }
+
+                        pDiv.className = `flex flex-col w-full ${bgClass} rounded border ${borderClass} shadow-sm p-1`; 
+                        
+                        const topRow = document.createElement('div');
+                        topRow.className = 'flex items-center justify-between w-full';
+                        
+                        if (p.img) {
+                            const img = document.createElement('img');
+                            img.src = p.img;
+                            img.className = 'w-5 h-5 object-contain';
+                            topRow.appendChild(img);
+                        } else {
+                            const icon = document.createElement('i');
+                            icon.className = 'fa-solid fa-cube text-gray-300 w-5 text-center';
+                            topRow.appendChild(icon);
+                        }
+                        
+                        const idSpan = document.createElement('span');
+                        idSpan.className = 'font-mono font-bold text-[9px] truncate ml-1';
+                        idSpan.innerText = p.id;
+                        topRow.appendChild(idSpan);
+
+                        if (p.isHighVolume) {
+                            const badge = document.createElement('span');
+                            badge.className = 'ml-auto text-[8px] bg-red-600 text-white px-1 rounded transform scale-75 origin-right';
+                            badge.innerText = '獨佔';
+                            topRow.appendChild(badge);
+                        }
+                        pDiv.appendChild(topRow);
+                        contentDiv.appendChild(pDiv);
+                    });
+
+                    cell.appendChild(contentDiv);
+                    gridContainer.appendChild(cell);
+                }
+            }
+        }
+
+        // --- 互動功能：搬移視窗 (Modal) ---
+        let currentSourceDrawer = null;
+        let selectedPartForMove = null;
+
+        window.openMoveModal = (drawerId, parts) => {
+            currentSourceDrawer = drawerId;
+            selectedPartForMove = null;
+            document.getElementById('modal-drawer-id').innerText = drawerId;
+            document.getElementById('modal-parts-list').innerHTML = '';
+            document.getElementById('target-drawer-input').value = '';
+            document.getElementById('move-confirm-area').classList.add('hidden');
+
+            const container = document.getElementById('modal-parts-list');
+            
+            if (parts.length === 0) {
+                container.innerHTML = '<div class="text-gray-400 text-center py-4 italic">此抽屜是空的</div>';
+            } else {
+                parts.forEach(p => {
+                    const div = document.createElement('div');
+                    div.className = 'flex items-center p-2 border rounded cursor-pointer hover:bg-blue-50 transition';
+                    div.onclick = () => selectPartToMove(div, p);
+                    
+                    const imgHtml = p.img ? `<img src="${p.img}" class="w-10 h-10 object-contain mr-2 bg-white rounded border">` : `<div class="w-10 h-10 bg-gray-200 rounded mr-2 flex items-center justify-center"><i class="fa-solid fa-cube text-gray-400"></i></div>`;
+                    
+                    div.innerHTML = `
+                        ${imgHtml}
+                        <div class="flex-1 overflow-hidden">
+                            <div class="font-bold font-mono text-sm">${p.id}</div>
+                            <div class="text-xs text-gray-500 truncate">${p.name}</div>
+                        </div>
+                        <i class="fa-regular fa-circle text-gray-300 text-xl ml-2 check-icon"></i>
+                    `;
+                    container.appendChild(div);
+                });
+            }
+
+            document.getElementById('move-modal').classList.remove('hidden');
+        };
+
+        window.closeMoveModal = () => {
+            document.getElementById('move-modal').classList.add('hidden');
+        };
+
+        function selectPartToMove(divElement, part) {
+            // 清除其他選取
+            const allItems = document.getElementById('modal-parts-list').children;
+            for(let item of allItems) {
+                item.classList.remove('border-blue-500', 'bg-blue-100');
+                item.querySelector('.check-icon').className = 'fa-regular fa-circle text-gray-300 text-xl ml-2 check-icon';
+            }
+            
+            // 選取當前
+            divElement.classList.add('border-blue-500', 'bg-blue-100');
+            divElement.querySelector('.check-icon').className = 'fa-solid fa-circle-check text-blue-600 text-xl ml-2 check-icon';
+            
+            selectedPartForMove = part;
+            document.getElementById('move-confirm-area').classList.remove('hidden');
+            document.getElementById('target-drawer-input').focus();
+        }
+
+        // 數字鍵盤輸入
+        window.appendNumber = (num) => {
+            const input = document.getElementById('target-drawer-input');
+            input.value += num;
+        };
+        window.clearNumber = () => {
+            const input = document.getElementById('target-drawer-input');
+            input.value = '';
+        };
+        window.backspaceNumber = () => {
+            const input = document.getElementById('target-drawer-input');
+            input.value = input.value.slice(0, -1);
+        };
+
+        // 執行搬移 (直接寫入 DB)
+        window.confirmMove = async () => {
+            if (!selectedPartForMove || !currentSourceDrawer) return;
+            const targetDrawer = document.getElementById('target-drawer-input').value.trim();
+            if (!targetDrawer) { alert("請輸入目標抽屜號碼"); return; }
+            if (targetDrawer === currentSourceDrawer) { alert("目標與來源相同"); return; }
+
+            const btn = document.getElementById('confirm-move-btn');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 搬移中...';
+            btn.disabled = true;
+
+            try {
+                const { db, updateDoc, doc, arrayUnion, arrayRemove } = window.dbFuncs;
+                const ref = doc(db, 'artifacts', 'lego-number-app', 'public', 'data', 'lego_mappings', selectedPartForMove.id);
+
+                // 1. 從舊位置移除
+                await updateDoc(ref, {
+                    drawers: arrayRemove(currentSourceDrawer)
+                });
+                // 2. 加入新位置
+                await updateDoc(ref, {
+                    drawers: arrayUnion(targetDrawer),
+                    updated_at: new Date().toISOString()
+                });
+
+                // 更新本地資料與 UI
+                // 移除舊的
+                const oldIdx = selectedPartForMove.new_drawers.indexOf(currentSourceDrawer);
+                if(oldIdx > -1) selectedPartForMove.new_drawers.splice(oldIdx, 1);
+                
+                // 加入新的
+                if(!selectedPartForMove.new_drawers.includes(targetDrawer)) {
+                    selectedPartForMove.new_drawers.push(targetDrawer);
+                }
+
+                // 更新畫面
+                closeMoveModal();
+                renderUI();
+                
+                // 小提示
+                const msg = document.createElement('div');
+                msg.className = 'fixed bottom-4 right-4 bg-green-600 text-white px-4 py-2 rounded shadow-lg z-[60] animate-bounce';
+                msg.innerHTML = `<i class="fa-solid fa-check mr-2"></i> ${selectedPartForMove.id} 已移至 ${targetDrawer}`;
+                document.body.appendChild(msg);
+                setTimeout(() => msg.remove(), 2000);
+
+            } catch (e) {
+                console.error("Move Error:", e);
+                alert("搬移失敗: " + e.message);
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        };
+
+        initApp();
+    </script>
+</head>
+<body class="bg-gray-100 text-gray-800">
+
+    <div class="sticky top-0 bg-white shadow-md z-50 p-4">
+        <div class="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <div>
+                <h1 class="text-xl font-bold"><i class="fa-solid fa-dolly text-blue-600 mr-2"></i>樂高抽屜手動搬移工具</h1>
+                <p class="text-xs text-gray-500" id="status">連接中...</p>
+            </div>
+            
+            <div class="flex flex-wrap gap-4 items-end bg-gray-50 p-2 rounded border">
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">Rows</label>
+                    <input type="number" id="cfg-rows" value="20" class="w-14 border rounded p-1 text-center" onchange="renderUI()">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">Cols</label>
+                    <input type="number" id="cfg-cols" value="18" class="w-14 border rounded p-1 text-center" onchange="renderUI()">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-600">主區上限</label>
+                    <input type="number" id="cfg-limit" value="360" class="w-14 border rounded p-1 text-center text-blue-600 font-bold" onchange="renderUI()">
+                </div>
+                <div class="h-8 w-px bg-gray-300 mx-2"></div>
+                <button id="load-btn" onclick="loadAndOptimize()" disabled class="bg-blue-600 text-white px-4 py-1.5 rounded font-bold hover:bg-blue-700 disabled:bg-gray-300 shadow">
+                    <i class="fa-solid fa-cloud-arrow-down mr-1"></i> 讀取雲端配置
+                </button>
+            </div>
+        </div>
+        <div class="max-w-7xl mx-auto mt-2 text-xs text-gray-500">
+            <i class="fa-solid fa-hand-pointer mr-1"></i> 點擊下方任意抽屜，即可開始搬移零件。
+        </div>
+    </div>
+
+    <div id="simulation-area" class="hidden max-w-[1400px] mx-auto p-4 h-[calc(100vh-140px)]">
+        <div class="bg-white p-4 rounded-lg shadow overflow-auto h-full flex flex-col">
+            <!-- 加回標題列，包含總數統計 -->
+            <div class="flex justify-between items-center mb-2 flex-shrink-0">
+                <h2 class="font-bold text-lg"><i class="fa-solid fa-th mr-2"></i>抽屜配置圖</h2>
+                <span class="text-sm bg-blue-100 text-blue-800 px-3 py-1 rounded-full font-bold">共 <span id="total-parts">0</span> 種零件</span>
+            </div>
+            <div id="grid-container" class="grid gap-1 border-4 border-gray-800 p-1 bg-gray-800 flex-1 overflow-auto" style="min-width: 1200px;">
+                <!-- Grid Cells -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Move Modal -->
+    <div id="move-modal" class="fixed inset-0 bg-black/60 z-[70] hidden flex items-center justify-center p-4 backdrop-blur-sm">
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-md flex flex-col max-h-[90vh]">
+            <!-- Header -->
+            <div class="p-4 border-b flex justify-between items-center bg-gray-50 rounded-t-xl">
+                <h3 class="font-bold text-lg text-gray-800"><i class="fa-solid fa-box-open text-blue-600 mr-2"></i>抽屜 <span id="modal-drawer-id" class="text-blue-700 text-2xl"></span> 的內容</h3>
+                <button onclick="closeMoveModal()" class="text-gray-400 hover:text-gray-600 w-8 h-8 rounded-full hover:bg-gray-200"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+
+            <!-- Content List -->
+            <div class="p-4 overflow-y-auto flex-1 min-h-[150px]" id="modal-parts-list">
+                <!-- Items injected here -->
+            </div>
+
+            <!-- Action Area -->
+            <div id="move-confirm-area" class="p-4 border-t bg-gray-50 hidden">
+                <p class="text-xs font-bold text-gray-600 mb-2">移動至哪個抽屜？</p>
+                <div class="flex gap-2 mb-3">
+                    <input type="number" id="target-drawer-input" class="flex-1 border-2 border-blue-500 rounded-lg p-2 text-2xl text-center font-bold" placeholder="?">
+                    <button id="confirm-move-btn" onclick="confirmMove()" class="bg-blue-600 text-white px-4 rounded-lg font-bold shadow hover:bg-blue-700 w-24">
+                        <i class="fa-solid fa-check"></i> 確認
+                    </button>
+                </div>
+                
+                <!-- Numpad -->
+                <div class="grid grid-cols-4 gap-2">
+                    <button onclick="appendNumber('1')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">1</button>
+                    <button onclick="appendNumber('2')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">2</button>
+                    <button onclick="appendNumber('3')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">3</button>
+                    <button onclick="backspaceNumber()" class="bg-red-50 border border-red-200 rounded p-2 hover:bg-red-100 text-red-500"><i class="fa-solid fa-delete-left"></i></button>
+                    
+                    <button onclick="appendNumber('4')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">4</button>
+                    <button onclick="appendNumber('5')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">5</button>
+                    <button onclick="appendNumber('6')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">6</button>
+                    <button onclick="clearNumber()" class="bg-gray-200 border rounded p-2 hover:bg-gray-300 text-gray-600 text-xs">CLR</button>
+
+                    <button onclick="appendNumber('7')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">7</button>
+                    <button onclick="appendNumber('8')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">8</button>
+                    <button onclick="appendNumber('9')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">9</button>
+                    <button onclick="appendNumber('0')" class="bg-white border rounded p-2 hover:bg-gray-100 font-bold text-lg">0</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
